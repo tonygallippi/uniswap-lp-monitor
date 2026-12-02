@@ -54,35 +54,34 @@ async function openingTime(p,previous={}){
 // a successful but lagging indexed response. Scan recent blocks only; never
 // replace complete explorer history with this partial window.
 async function latestBaseClaims(p){
- if(p.chain!=='base'||!Number.isSafeInteger(p.block))return [];
- const manager=CHAINS.base.manager,topic='0x'+word(p.id),head=p.block;
+ if(p.chain!=='base')return [];
+ const manager=CHAINS.base.manager,topic='0x'+word(p.id);
  const endpoints=['https://base-rpc.publicnode.com','https://base.gateway.tenderly.co','https://mainnet.base.org'];
- const call=async(method,params)=>{
-  let last;
-  for(const endpoint of endpoints){
-   try{const r=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params}),signal:AbortSignal.timeout(10000)});
-    const d=await r.json();if(!r.ok||d.error||d.result==null)throw Error(d.error?.message||'RPC unavailable');return d.result;
-   }catch(e){last=e}
-  }
-  throw Error('Recent claim verification failed across all Base RPC sources: '+(last?.message||'unknown'));
- };
- // A Base claim from several hours ago can be thousands of blocks back.
- const floor=Math.max(0,head-160000),hex=n=>'0x'+n.toString(16);
+ const call=async(url,method,params)=>{const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params}),signal:AbortSignal.timeout(10000)});const d=await r.json();if(!r.ok||d.error||d.result==null)throw Error(d.error?.message||'RPC unavailable');return d.result};
+ const heads=await Promise.allSettled(endpoints.map(async url=>({url,head:Number(BigInt(await call(url,'eth_blockNumber',[])))})));
+ const providers=heads.filter(x=>x.status==='fulfilled'&&Number.isSafeInteger(x.value.head)).map(x=>x.value);
+ if(!providers.length)throw Error('No Base RPC head available');
+ const head=Math.max(...providers.map(x=>x.head)),floor=Math.max(0,head-160000),hex=n=>'0x'+n.toString(16);
+ const blocks=new Map();
  for(let end=head;end>=floor;end-=2000){
   const start=Math.max(floor,end-1999);
-  const logs=await call('eth_getLogs',[{address:manager,fromBlock:hex(start),toBlock:hex(end),topics:[COLLECT,topic]}]);
-  if(!Array.isArray(logs))throw Error('Invalid recent claims');
-  if(logs.length){
-   const blocks=new Map();
-   await Promise.all([...new Set(logs.map(l=>l.blockNumber))].map(async block=>{
-    const b=await call('eth_getBlockByNumber',[block,false]);blocks.set(block,Number(BigInt(b.timestamp)));
-   }));
-   return logs.map(l=>{
-    if(l.removed||l.address?.toLowerCase()!==manager||l.topics?.[0]?.toLowerCase()!==COLLECT||l.topics?.[1]?.toLowerCase()!==topic)throw Error('Invalid recent claim log');
-    const w=words(l.data);
-    return {hash:l.transactionHash,index:Number(BigInt(l.logIndex)),timestamp:blocks.get(l.blockNumber),amounts:[Number(uint(w[1]))/10**p.tokens[0].decimals,Number(uint(w[2]))/10**p.tokens[1].decimals]};
-   });
-  }
+  const results=await Promise.allSettled(providers.filter(x=>x.head>=end).map(async ({url})=>{
+   const logs=await call(url,'eth_getLogs',[{address:manager,fromBlock:hex(start),toBlock:hex(end),topics:[COLLECT,topic]}]);
+   if(!Array.isArray(logs))throw Error('Invalid recent claims');
+   const rows=[];
+   for(const l of logs){
+    const n=Number(BigInt(l.blockNumber));
+    if(l.removed||l.address?.toLowerCase()!==manager||l.topics?.[0]?.toLowerCase()!==COLLECT||l.topics?.[1]?.toLowerCase()!==topic||n<start||n>end||!/^0x(?:[a-f0-9]{64}){3}$/i.test(l.data)||!/^0x[a-f0-9]{64}$/i.test(l.transactionHash))throw Error('Invalid recent claim log');
+    const w=words(l.data),amounts=[Number(uint(w[1]))/10**p.tokens[0].decimals,Number(uint(w[2]))/10**p.tokens[1].decimals];
+    if(!amounts.some(a=>a>0))continue;
+    if(!blocks.has(n)){const block=await call(url,'eth_getBlockByNumber',[l.blockNumber,false]);const ts=Number(BigInt(block.timestamp));if(Number(BigInt(block.number))!==n||ts<=0)throw Error('Invalid claim block');blocks.set(n,ts)}
+    rows.push({hash:l.transactionHash.toLowerCase(),index:Number(BigInt(l.logIndex)),timestamp:blocks.get(n),amounts});
+   }return rows;
+  }));
+  const good=results.filter(x=>x.status==='fulfilled');
+  if(!good.length)throw Error('All Base RPC providers failed for blocks '+start+'–'+end);
+  const rows=[...new Map(good.flatMap(x=>x.value).map(r=>[r.hash+':'+r.index,r])).values()];
+  if(rows.length)return rows;
  }
  return [];
 }
@@ -108,7 +107,7 @@ export async function positionHistory(position,previous={}){
   // Explorer failure must not prevent an independent recent-claim check.
   let rpcError=null;
   try{
-   const verified=await latestBaseClaims(p);
+   let verified=[];try{verified=await latestBaseClaims(p)}catch(e){rpcError=e}
    let checkpoints=[];try{checkpoints=await checkpointClaims(p)}catch(e){console.warn('Claim checkpoint verification failed',e)}
    if(verified.length||checkpoints.length){
     const rows=[...new Map([...(previous.rows||[]),...verified,...checkpoints].map(r=>[r.hash+':'+r.index,r])).values()].sort((a,b)=>b.timestamp-a.timestamp);
@@ -117,7 +116,7 @@ export async function positionHistory(position,previous={}){
    }
   }catch(e){rpcError=e}
   try{return await recentRpcHistory(position,previous)}catch(e){rpcError=e}
-  return {status:'unavailable',rows:[],checkedAt:null,error:'Explorer: '+(explorerError?.message||'unavailable')+'; RPC: '+(rpcError?.message||'no recent claim detected')};
+  return {status:'unavailable',rows:previous.rows||[],checkedAt:null,error:'Explorer: '+(explorerError?.message||'unavailable')+'; RPC: '+(rpcError?.message||'no recent claim detected')};
  }
 }
 
